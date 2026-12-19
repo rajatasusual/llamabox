@@ -49,12 +49,13 @@ driver = GraphDatabase.driver(
 )
         
 schema = (
-    TextField("content"),
-    TagField("genre"),
+    TextField("snippet"),
+    TextField("title"),
+    TagField("date"),
     VectorField("embedding", "HNSW", {
         "TYPE": "FLOAT32",
         "DIM": 768,
-        "DISTANCE_METRIC": "L2"
+        "DISTANCE_METRIC": "COSINE"
     })
 )
 
@@ -70,66 +71,156 @@ except Exception as e:
         print("Error creating index:", e)
 
 def embed_snippet(data, timestamp, test=False):
-    """Processes the snippet data: gets embeddings, stores them, and enqueues an extraction task."""
+    """
+    Generate embeddings for valid snippets, store documents in Redis,
+    and enqueue extraction tasks.
+
+    In test mode, process and return the first document ID without
+    enqueueing background tasks.
+    """
     try:
-        snippets = [item["snippet"] for item in data if "snippet" in item and item["snippet"].strip()]
+        # Keep each valid item paired with its corresponding embedding.
+        valid_items = [
+            item for item in data
+            if isinstance(item, dict)
+            and isinstance(item.get("snippet"), str)
+            and item["snippet"].strip()
+        ]
 
-        if not snippets:
+        if not valid_items:
             print(f"[{timestamp}] No valid snippets found. Skipping processing.")
-            return
+            return None
 
-        try:
-            response = requests.post(EMBEDDING_SERVER, json={"content": snippets})
-            response.raise_for_status()  # Raises exception for 4xx/5xx errors
-        except requests.exceptions.HTTPError as http_err:
-            print(f"HTTP error: {http_err}")
-        except requests.exceptions.ConnectionError as conn_err:
-            print(f"Connection error: {conn_err}")
+        snippets = [item["snippet"] for item in valid_items]
 
-        if response.status_code == 200:
-            embeddings = [item['embedding'][0] for item in response.json()]
-            if len(embeddings) != len(snippets):
-                print(f"[{timestamp}] Warning: Mismatch between snippets and embeddings count!")
-                return
+        # Request embeddings.
+        response = requests.post(
+            EMBEDDING_SERVER,
+            json={"content": snippets},
+            timeout=120
+        )
+        response.raise_for_status()
 
-            processed_data = [
-                {
-                    **{k: item[k] for k in ['date', 'title', 'url'] if k in item},
-                    "snippet": item["snippet"],
-                    "embedding": embedding
-                }
-                for item, embedding in zip(data, embeddings)
-            ]
+        embedding_response = response.json()
 
-            for item in processed_data:
-                doc_id = str(uuid.uuid4())
-                item["id"] = doc_id
-                embedding_bytes = np.array(item["embedding"], dtype=np.float32).tobytes()
-                store_document_in_redis(doc_id, item, embedding_bytes)
+        if not isinstance(embedding_response, list):
+            raise ValueError(
+                "Embedding server returned an unexpected response format."
+            )
 
-                if test:
-                    return doc_id
-                else:
-                    queue = Queue("snippet_queue", connection=redis_conn)
-                    queue.enqueue(extract_snippet, {"doc_id": doc_id}, retry=Retry(max=3, interval=[10, 30, 60]))  # Retry 3 times with increasing delay
+        embeddings = []
 
-            if not test:
-                # Save the processed data to a local file
-                save_to_local_file(VECTOR_STORE, {"timestamp": timestamp, "data": processed_data})
-            print(f"[{timestamp}] Successfully processed {len(snippets)} snippets.")
+        for result in embedding_response:
+            if (
+                not isinstance(result, dict)
+                or not isinstance(result.get("embedding"), list)
+                or not result["embedding"]
+            ):
+                raise ValueError(
+                    "Embedding response contains an invalid embedding."
+                )
 
-        else:
-            print(f"[{timestamp}] Embedding server error: {response.status_code} - {response.text}")
+            embeddings.append(result["embedding"][0])
+
+        if len(embeddings) != len(valid_items):
+            raise ValueError(
+                f"Embedding count mismatch: received {len(embeddings)} "
+                f"embeddings for {len(valid_items)} snippets."
+            )
+
+        processed_data = []
+
+        for item, embedding in zip(valid_items, embeddings):
+            processed_item = {
+                **{
+                    key: item[key]
+                    for key in ("date", "title", "url")
+                    if key in item
+                },
+                "snippet": item["snippet"],
+                "embedding": embedding
+            }
+
+            processed_data.append(processed_item)
+
+        queue = None
+
+        if not test:
+            queue = Queue("snippet_queue", connection=redis_conn)
+
+        processed_ids = []
+
+        for item in processed_data:
+            doc_id = str(uuid.uuid4())
+            item["id"] = doc_id
+
+            embedding_bytes = np.asarray(
+                item["embedding"],
+                dtype=np.float32
+            ).tobytes()
+
+            # Pass the Redis connection explicitly to the helper.
+            store_document_in_redis(
+                redis_conn,
+                doc_id,
+                item,
+                embedding_bytes
+            )
+
+            processed_ids.append(doc_id)
+
+            if test:
+                print(
+                    f"[{timestamp}] Successfully processed test document "
+                    f"{doc_id}."
+                )
+                return doc_id
+
+            queue.enqueue(
+                extract_snippet,
+                {"doc_id": doc_id},
+                retry=Retry(
+                    max=3,
+                    interval=[10, 30, 60]
+                )
+            )
+
+        # Save processed documents locally outside test mode.
+        save_to_local_file(
+            VECTOR_STORE,
+            {
+                "timestamp": timestamp,
+                "data": processed_data
+            }
+        )
+
+        print(
+            f"[{timestamp}] Successfully processed "
+            f"{len(processed_data)} snippets."
+        )
+
+        return processed_ids
+
+    except requests.exceptions.Timeout as e:
+        error_message = f"Embedding server timed out: {e}"
+
+    except requests.exceptions.HTTPError as e:
+        error_message = f"Embedding server HTTP error: {e}"
+
+    except requests.exceptions.ConnectionError as e:
+        error_message = f"Could not connect to embedding server: {e}"
 
     except Exception as e:
-        print(f"[{timestamp}] Error processing snippet: {e}")
-        if test:
-            # throw an exception to indicate failure
-            raise Exception(f"Failed to process snippet data: {e}")
-    finally:
-        redis_conn.close()
-        print("Redis connection closed.")
-        gc.collect()  # Trigger garbage collection
+        error_message = f"Error processing snippet: {e}"
+
+    print(f"[{timestamp}] {error_message}")
+
+    if test:
+        raise Exception(
+            f"Failed to process snippet data: {error_message}"
+        )
+
+    return None
 
 @retry((requests.exceptions.RequestException, SystemExit), tries=3, delay=5)
 def extract_snippet(task_payload, test=False):
@@ -184,8 +275,6 @@ def extract_snippet(task_payload, test=False):
             # throw an exception to indicate failure
             raise Exception(f"Failed to extract information for doc ID: {doc_id}")
     finally:
-        redis_conn.close()
-        print("Redis connection closed.")
         gc.collect()  # Trigger garbage collection
 
 def load_snippet(task_payload, test=False):
@@ -289,8 +378,4 @@ def load_snippet(task_payload, test=False):
         if test:
             raise Exception(f"Failed to load snippet into Neo4j for doc ID: {doc_id}")
     finally:
-        redis_conn.close()
-        print("Redis connection closed.")
-        driver.close()
-        print("Neo4j driver closed.")
         gc.collect()

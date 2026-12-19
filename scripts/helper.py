@@ -1,4 +1,5 @@
 import gc  # Import garbage collection module
+import os
 
 import requests
 import numpy as np
@@ -25,6 +26,7 @@ LLAMA_SERVER = os.getenv(
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+redis_conn = Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=False)
 
 NEO4J_URI = os.getenv(
     "NEO4J_URI",
@@ -47,11 +49,16 @@ def decode_redis_data(doc_data):
         decoded_data[key_decoded] = value_decoded
     return decoded_data
 
-def store_document_in_redis(doc_id, item, embedding_bytes):
-    """Store document and embedding in Redis."""
-    mapping = {k: str(v) for k, v in item.items() if k != "embedding"}
+def store_document_in_redis(redis_conn, doc_id, item, embedding_bytes):
+    mapping = {
+        k: str(v)
+        for k, v in item.items()
+        if k != "embedding"
+    }
+
+    mapping["embedding"] = embedding_bytes
+
     redis_conn.hset(f"doc:{doc_id}", mapping=mapping)
-    redis_conn.hset(f"doc:{doc_id}", "embedding", embedding_bytes)
     print(f"Added document with UUID: {doc_id}")
 
 def save_to_local_file(file_path, data):
@@ -60,23 +67,28 @@ def save_to_local_file(file_path, data):
         json.dump(data, f)
         f.write("\n")
         
-def redis_search(query_text, k=5):
+def redis_search(redis_conn,query_text, k=5):
     """Search for documents in Redis using the query text."""
     try: 
         # Compute embedding from the query text
         response = requests.post(EMBEDDING_SERVER, json={"content": [query_text]})
-        if response.status_code != 200:
-            return jsonify({"error": "Failed to compute embedding"}), 500
+        response.raise_for_status()
 
         query_embedding = np.array(response.json()[0]['embedding'], dtype=np.float32).tobytes()
 
         # KNN Search Query using your "vector_idx"
         search_query = (
-            Query(f"*=>[KNN {k} @embedding $vec AS score]")  # Find k nearest neighbors
-            .sort_by("score", asc=False)  # Sort by similarity score
-            .return_fields("score")  # Retrieve content and score
-            .paging(0, 5)  # Limit results
-            .dialect(2)  # Use dialect 2 for better query parsing
+            Query(f"*=>[KNN {k} @embedding $vec AS score]")
+            .sort_by("score", asc=True)
+            .return_fields(
+                "title",
+                "url",
+                "date",
+                "snippet",
+                "score"
+            )
+            .paging(0, k)
+            .dialect(2)
         )
 
         # Perform the search in Redis
@@ -107,7 +119,6 @@ def redis_search(query_text, k=5):
     except Exception as e:
         raise Exception(f"Failed to perform Redis search: {e}")
     finally:
-        redis_conn.close()
         gc.collect()
 
 def neo4j_enrich(doc_ids):
@@ -217,7 +228,7 @@ def rerank_docs(query_text, redis_docs, top_k=3):
         return redis_docs[:top_k]  # Fallback: return top-k from original
 
 def neo4j_search(query_text, k=5):
-    top_docs = redis_search(query_text, k)
+    top_docs = redis_search(redis_conn, query_text, k)
     top_docs = rerank_docs(query_text, top_docs)
 
     # Extract raw doc IDs (strip "doc:" prefix)
@@ -290,7 +301,7 @@ def build_prompt(query, facts, entities, docs, include_content=True):
         "---",
     ]
     if include_content:
-        lines.append("\Information:")
+        lines.append("\nInformation:")
         for idx, doc in enumerate(docs, 1):
             lines.append(f"\nDocument {idx}:\n{doc['content']}")
 
@@ -335,20 +346,40 @@ def context_search(query_text, k=5):
     Fetches relevant documents from Redis and enriches them with Neo4j insights.
     Merges entities, relations, and document metadata from Neo4j.
     """
-    neo4j_data = nsearch(query_text)
+    redis_docs = redis_search(redis_conn, query_text, k)
 
-    # Merge Neo4j insights with Redis data
-    for raw_doc_id, doc in doc_id_map.items():
-        neo_data = neo4j_data.get(raw_doc_id, {})
-        metadata = neo_data.get("metadata", {})
+    if not redis_docs:
+        return {
+            "completion": None,
+            "prompt": None,
+            "facts_used": [],
+            "named_entities": {}
+        }
 
-        # Merge metadata from Neo4j (prefer Redis unless Neo4j has newer info)
-        doc["neo4j_title"] = metadata.get("title", "")
-        doc["neo4j_url"] = metadata.get("url", "")
-        doc["neo4j_date"] = metadata.get("date", "")
+    reranked_docs = rerank_docs(
+        query_text,
+        redis_docs,
+        top_k=k
+    )
 
-        # Add Neo4j entities and relations
+    doc_ids = [
+        doc["id"].split(":", 1)[1]
+        for doc in reranked_docs
+    ]
+
+    neo4j_data = neo4j_enrich(doc_ids)
+
+    for doc in reranked_docs:
+        doc_id = doc["id"].split(":", 1)[1]
+
+        neo_data = neo4j_data.get(doc_id, {})
+
         doc["entities"] = neo_data.get("entities", [])
-        doc["neo4j_relations"] = neo_data.get("relations", [])
- 
-    return generate_answer(query_text, doc_id_map.values())
+        doc["neo4j_relations"] = neo_data.get(
+            "relations", []
+        )
+
+    return generate_answer(
+        query_text,
+        reranked_docs
+    )

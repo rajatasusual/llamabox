@@ -129,7 +129,7 @@ def rsearch():
 
     try:
         # Compute the embedding for the query
-        documents = redis_search(query_text)
+        documents = redis_search(redis_conn, query_text)
         if not documents:
             return jsonify({"message": "No similar documents found"}), 200
         return jsonify({"documents": documents}), 200

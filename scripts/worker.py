@@ -17,17 +17,36 @@ import numpy as np
 from helper import decode_redis_data, store_document_in_redis, save_to_local_file
 
 # Configuration
-EMBEDDING_SERVER = "http://localhost:8000/embedding"  # Llama-cpp endpoint
-REDIS_HOST = "localhost"
-REDIS_PORT = 6379
-VECTOR_STORE = "vectors.json"  # Local storage for embeddings (replace with DB if needed)
-ENTITY_STORE = "entities.json"  # Local storage for entities (replace with DB if needed)
-NEO4J_URI = "bolt://localhost:7687"  # Neo4j URI
-neo4j_username = os.getenv("NEO4J_USERNAME", "neo4j")
-neo4j_password = os.getenv("NEO4J_PASSWORD", "password")  # Default password, change as needed
+# Configuration
+EMBEDDING_SERVER = os.getenv(
+    "EMBEDDING_SERVER",
+    "http://localhost:8000/embedding"
+)
 
-redis_conn = Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=False)
-driver = GraphDatabase.driver(NEO4J_URI, auth=(neo4j_username, neo4j_password))
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+
+VECTOR_STORE = "vectors.json"
+ENTITY_STORE = "entities.json"
+
+NEO4J_URI = os.getenv(
+    "NEO4J_URI",
+    "bolt://localhost:7687"
+)
+
+NEO4J_USERNAME = os.getenv("NEO4J_USERNAME", "neo4j")
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
+
+redis_conn = Redis(
+    host=REDIS_HOST,
+    port=REDIS_PORT,
+    decode_responses=False
+)
+
+driver = GraphDatabase.driver(
+    NEO4J_URI,
+    auth=(NEO4J_USERNAME, NEO4J_PASSWORD)
+)
         
 schema = (
     TextField("content"),
@@ -131,7 +150,7 @@ def extract_snippet(task_payload, test=False):
         
         snippet = doc_data["snippet"]
 
-        from information_extractor.main import extract_information
+        from information_extractor.pipeline import extract_information
 
         relations, named_entities = extract_information(snippet)
 

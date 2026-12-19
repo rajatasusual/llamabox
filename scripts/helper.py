@@ -8,19 +8,31 @@ from redis import Redis
 from redis.commands.search.query import Query
 from neo4j import GraphDatabase
 
-EMBEDDING_SERVER = "http://localhost:8000/embedding"  # Llama-cpp endpoint
-RERANK_SERVER = "http://localhost:8008/rerank"
-LLAMA_SERVER = "http://localhost:8080/completion"
-REDIS_HOST = "localhost"
-REDIS_PORT = 6379
+EMBEDDING_SERVER = os.getenv(
+    "EMBEDDING_SERVER",
+    "http://localhost:8000/embedding"
+)
 
-# Redis connection (set decode_responses=False to handle binary data properly)
-redis_conn = Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=False)
+RERANK_SERVER = os.getenv(
+    "RERANK_SERVER",
+    "http://localhost:8008/rerank"
+)
 
-# Neo4j connection
-NEO4J_URI = "bolt://localhost:7687"
-NEO4J_USER = "neo4j"
-NEO4J_PASSWORD = "password"
+LLAMA_SERVER = os.getenv(
+    "LLAMA_SERVER",
+    "http://localhost:8080/completion"
+)
+
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+
+NEO4J_URI = os.getenv(
+    "NEO4J_URI",
+    "bolt://localhost:7687"
+)
+
+NEO4J_USER = os.getenv("NEO4J_USERNAME", "neo4j")
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD")
 driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
 
 def decode_redis_data(doc_data):

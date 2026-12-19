@@ -16,7 +16,11 @@ from helper import decode_redis_data, redis_search, neo4j_search, context_search
 app = Flask(__name__)
 data_folder = './data'
 
-redis_conn = Redis(host='localhost', port=6379, decode_responses=False)
+redis_conn = Redis(
+    host=os.getenv("REDIS_HOST", "localhost"),
+    port=int(os.getenv("REDIS_PORT", "6379")),
+    decode_responses=False
+)
 queue = Queue('snippet_queue', connection=redis_conn)  # Create Redis-backed queue
 
 if not os.path.exists(data_folder):

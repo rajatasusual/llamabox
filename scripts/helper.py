@@ -300,10 +300,17 @@ def build_prompt(query, facts, entities, docs, include_content=True):
         "Rules:\n1. ONLY use the provided facts and documents.\n2. DO NOT use external or assumed information.\n3. If unsure, reply: 'Not enough information.'\n4. Keep the answer short and direct.",
         "---",
     ]
+    MAX_DOC_CHARS = 2500
+
     if include_content:
         lines.append("\nInformation:")
+
         for idx, doc in enumerate(docs, 1):
-            lines.append(f"\nDocument {idx}:\n{doc['content']}")
+            content = doc.get("content", "")[:MAX_DOC_CHARS]
+
+            lines.append(
+                f"\nDocument {idx}:\n{content}"
+            )
 
     if facts:
         lines.append("\nFacts:")
@@ -323,10 +330,30 @@ def build_prompt(query, facts, entities, docs, include_content=True):
     return "\n".join(lines)
 
 def call_slm(prompt, endpoint=LLAMA_SERVER):
-    payload = {"prompt": prompt}
-    response = requests.post(endpoint, json=payload)
-    response.raise_for_status()
-    return response.json() if response.status_code == 200 else None
+    payload = {
+        "prompt": prompt,
+        "n_predict": 384,
+        "temperature": 0.2
+    }
+
+    try:
+        response = requests.post(
+            endpoint,
+            json=payload,
+            timeout=(10, 90)
+        )
+
+        response.raise_for_status()
+
+        return response.json()
+
+    except requests.Timeout:
+        print("LLM request timed out")
+        raise
+
+    except requests.RequestException as e:
+        print(f"LLM request failed: {e}")
+        raise
 
 def generate_answer(query, docs, include_content=True):
     facts, entities = extract_facts_and_entities(docs)

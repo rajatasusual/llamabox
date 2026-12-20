@@ -23,6 +23,11 @@ LLAMA_SERVER = os.getenv(
     "LLAMA_SERVER",
     "http://localhost:8080/completion"
 )
+LLAMA_API_KEY = os.getenv("LLAMA_API_KEY") or os.getenv("AFM_API_KEY")
+LLAMA_TIMEOUT_CONNECT = float(os.getenv("LLAMA_TIMEOUT_CONNECT", "10"))
+LLAMA_TIMEOUT_READ = float(os.getenv("LLAMA_TIMEOUT_READ", "180"))
+LLAMA_N_PREDICT = int(os.getenv("LLAMA_N_PREDICT", "384"))
+LLAMA_TEMPERATURE = float(os.getenv("LLAMA_TEMPERATURE", "0.2"))
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
@@ -330,29 +335,82 @@ def build_prompt(query, facts, entities, docs, include_content=True):
     return "\n".join(lines)
 
 def call_slm(prompt, endpoint=LLAMA_SERVER):
+    """
+    Send a prompt to the configured text-generation endpoint.
+
+    Compatible with llama.cpp's /completion endpoint and the AFM adapter.
+    The provider response is returned as a dictionary so existing callers
+    retain the original response-object contract.
+    """
     payload = {
         "prompt": prompt,
-        "n_predict": 384,
-        "temperature": 0.2
+        "n_predict": LLAMA_N_PREDICT,
+        "temperature": LLAMA_TEMPERATURE
     }
+
+    headers = {"Content-Type": "application/json"}
+    if LLAMA_API_KEY:
+        headers["Authorization"] = f"Bearer {LLAMA_API_KEY}"
 
     try:
         response = requests.post(
             endpoint,
             json=payload,
-            timeout=(10, 90)
+            headers=headers,
+            timeout=(LLAMA_TIMEOUT_CONNECT, LLAMA_TIMEOUT_READ)
         )
-
         response.raise_for_status()
 
-        return response.json()
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise ValueError(
+                "Text-generation service returned a non-JSON response."
+            ) from exc
+
+        if not isinstance(result, dict):
+            raise ValueError(
+                "Text-generation service returned an unexpected response: "
+                "expected a JSON object."
+            )
+
+        # llama.cpp and the AFM adapter use "content". Accept common
+        # alternative response fields as well, but do not silently accept
+        # an error or empty response.
+        content = result.get("content")
+        if content is None:
+            content = result.get("completion")
+        if content is None:
+            content = result.get("response")
+        if content is None:
+            content = result.get("text")
+
+        if content is None:
+            choices = result.get("choices")
+            if isinstance(choices, list) and choices:
+                first_choice = choices[0]
+                if isinstance(first_choice, dict):
+                    content = first_choice.get("text")
+                    if content is None:
+                        message = first_choice.get("message")
+                        if isinstance(message, dict):
+                            content = message.get("content")
+
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(
+                "Text-generation response did not contain non-empty text "
+                "in a supported field (content, completion, response, text, "
+                "or choices)."
+            )
+
+        return result
 
     except requests.Timeout:
         print("LLM request timed out")
         raise
 
-    except requests.RequestException as e:
-        print(f"LLM request failed: {e}")
+    except requests.RequestException as exc:
+        print(f"LLM request failed: {exc}")
         raise
 
 def generate_answer(query, docs, include_content=True):
